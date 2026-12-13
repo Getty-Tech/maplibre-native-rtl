@@ -11,6 +11,17 @@ android_version="${ANDROID_VERSION}-rtl${BUILD}"
 tag="android-${ANDROID_VERSION}-ios-${IOS_VERSION}-rtl${BUILD}"
 repo_url="https://github.com/${GITHUB_REPOSITORY}"
 
+# The files were built from the commit this workflow run started on. If main has other
+# versions or patches by now, the names written below would not match the files.
+if [ -n "${GITHUB_SHA:-}" ] && ! git diff --quiet "$GITHUB_SHA" HEAD -- versions.env patches; then
+  echo "main changed versions.env or patches since this run started. Run the workflow again." >&2
+  exit 1
+fi
+test -s "$maven/org/maplibre/gl/android-sdk-opengl/$android_version/android-sdk-opengl-$android_version.aar" \
+  || { echo "the Maven files are not version $android_version" >&2; exit 1; }
+test -s "$ios/checksum.txt" && test -s "$ios/MapLibre.dynamic.xcframework.zip" \
+  || { echo "the iOS files are missing" >&2; exit 1; }
+
 if gh release view "$tag" >/dev/null 2>&1; then
   echo "release $tag exists already. Raise BUILD in versions.env." >&2
   exit 1

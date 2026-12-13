@@ -47,10 +47,10 @@ index 9fecfcd..fa9b775 100644
      UErrorCode errorCode = U_ZERO_ERROR;
      auto logicalLength = static_cast<int32_t>(logicalEnd - logicalStart);
 diff --git i/src/mbgl/layout/symbol_layout.cpp w/src/mbgl/layout/symbol_layout.cpp
-index 8c216c4..0879113 100644
+index 8c216c4..e76a9b0 100644
 --- i/src/mbgl/layout/symbol_layout.cpp
 +++ w/src/mbgl/layout/symbol_layout.cpp
-@@ -198,58 +198,94 @@ SymbolLayout::SymbolLayout(const BucketParameters& parameters,
+@@ -198,58 +198,132 @@ SymbolLayout::SymbolLayout(const BucketParameters& parameters,
                              u8string = platform::lowercase(u8string);
                          }
  
@@ -114,16 +114,54 @@ index 8c216c4..0879113 100644
 -                                                             subStringtype,
 -                                                             true,
 -                                                             section.textColor);
-+                        // A space, a digit or light punctuation between two runs of
-+                        // the same font-face (or between such a run and the end of the label)
-+                        // goes to that font-face too. Sections are laid out left to right in
-+                        // logical order and never reordered against each other, so a space
-+                        // left on the PBF path would put the words of a right-to-left name in
-+                        // reversed order. The font-face must have these glyphs.
++                        // A space, a digit or common punctuation between two runs of the same
++                        // font-face (or between such a run and the end of the label) goes to that
++                        // font-face too. Sections are laid out left to right in logical order and
++                        // never reordered against each other, so a space or a hyphen left on the
++                        // PBF path would put the parts of a right-to-left name in reversed order.
++                        // The font-face must have these glyphs.
 +                        if (layoutParameters.fontFaces) {
 +                            const auto isJoiner = [](char16_t c) {
-+                                return c == u' ' || c == u'\u00A0' || (c >= u'0' && c <= u'9') || c == u'.' ||
-+                                       c == u',' || c == u':' || c == u'!';
++                                switch (c) {
++                                    case u' ':
++                                    case u'\u00A0':
++                                    case u'!':
++                                    case u'"':
++                                    case u'#':
++                                    case u'%':
++                                    case u'&':
++                                    case u'\'':
++                                    case u'(':
++                                    case u')':
++                                    case u'*':
++                                    case u'+':
++                                    case u',':
++                                    case u'-':
++                                    case u'.':
++                                    case u'/':
++                                    case u':':
++                                    case u';':
++                                    case u'<':
++                                    case u'=':
++                                    case u'>':
++                                    case u'?':
++                                    case u'@':
++                                    case u'[':
++                                    case u'\\':
++                                    case u']':
++                                    case u'_':
++                                    case u'{':
++                                    case u'|':
++                                    case u'}':
++                                    case u'\u00AB':
++                                    case u'\u00BB':
++                                    case u'\u2013':
++                                    case u'\u2014':
++                                    case u'\u2026':
++                                        return true;
++                                    default:
++                                        return c >= u'0' && c <= u'9';
++                                }
 +                            };
 +                            std::size_t ci = 0;
 +                            while (ci < charCount) {

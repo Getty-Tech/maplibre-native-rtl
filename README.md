@@ -21,17 +21,19 @@ The patch makes the font-face path split a label into direction runs and shape e
 - `GlyphManager::hbShaping` and `HBShaper::createComplexGlyphIDs` take the direction of a run. A right-to-left run goes to HarfBuzz as one buffer with `HB_DIRECTION_RTL`.
 - `GeometryTile::onGlyphsAvailable` shapes each run on its own.
 - `SymbolLayout` hands the font-face path the original code points. ICU shaping still runs for text on the glyph-file path.
-- A space, a digit or one of `. , : !` between two runs of the same font face, or between such a run and the end of the label, goes to that font face too. The engine lays sections out left to right and never reorders them against each other, so a space left on the glyph-file path would put the words of a two-word name in reversed order. The font must contain these characters.
+- A space, a digit or a common punctuation mark between two runs of the same font face, or between such a run and the end of the label, goes to that font face too. The engine lays sections out left to right and never reorders them against each other, so a space or a hyphen left on the glyph-file path would put the parts of a name in reversed order ("خانەقا - ۱۰۹" would show the number on the right). The marks are `! " # % & ' ( ) * + , - . / : ; < = > ? @ [ \ ] _ { | }`, `« »`, the en dash, the em dash and the ellipsis. **The font must contain all of them**, and Arabic fonts often lack the ASCII ones. A mark the font lacks draws as an empty box.
 
 A style without `font-faces` draws exactly as the stock engine does.
 
 The patch is based on the one posted in the issue above by the GitHub user yusfrubar-sketch. This repository ports it to the pinned commit and adds the rule for spaces, digits and punctuation.
 
+Add `U+200C-200D` to the `unicode-range` of the face. A zero-width non-joiner inside a word otherwise splits it into two sections.
+
 ## Known limits
 
 - A font-face run never wraps. A long Arabic or Kurdish name stays on one line.
 - A label that starts in Arabic script and ends in Latin script keeps the Arabic part on the left. The Unicode rule puts it on the right.
-- A label that mixes scripts is still a row of sections in logical order. Only the text inside a font-face section is reordered.
+- A label that mixes scripts is still a row of sections in logical order. Only the text inside a font-face section is reordered. A Latin letter between two Arabic words splits them into sections.
 
 ## Versions
 
@@ -39,7 +41,7 @@ The patch is based on the one posted in the issue above by the GitHub user yusfr
 
 | | Upstream | Published as |
 |---|---|---|
-| Android | `android-v13.0.2` | `org.maplibre.gl:android-sdk-opengl:13.0.2-rtl1` |
+| Android | `android-v13.0.2` | `org.maplibre.gl:android-sdk-opengl:13.0.2-rtl2` |
 | iOS | `ios-v6.25.0` | Swift package of this repository, product `MapLibre` |
 
 Both upstream tags are the same commit, `6849681f`. They are the versions `@maplibre/maplibre-react-native` 11.0.1 uses.
@@ -55,7 +57,7 @@ repositories {
     maven { url "https://raw.githubusercontent.com/Getty-Tech/maplibre-native-rtl/<commit of the maven branch>" }
 }
 dependencies {
-    implementation "org.maplibre.gl:android-sdk-opengl:13.0.2-rtl1"
+    implementation "org.maplibre.gl:android-sdk-opengl:13.0.2-rtl2"
 }
 ```
 
@@ -69,7 +71,7 @@ The AAR holds `arm64-v8a`, `armeabi-v7a`, `x86` and `x86_64`. The POM is the ups
 "font-faces": {
   "Noto Sans Regular": [
     { "url": "https://example.com/NotoNaskhArabic-Regular.ttf",
-      "unicode-range": ["U+0600-06FF", "U+0750-077F", "U+08A0-08FF", "U+FB50-FDFF", "U+FE70-FEFF"] }
+      "unicode-range": ["U+0600-06FF", "U+0750-077F", "U+08A0-08FF", "U+FB50-FDFF", "U+FE70-FEFF", "U+200C-200D"] }
   ]
 }
 ```
