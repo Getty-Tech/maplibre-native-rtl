@@ -1,0 +1,152 @@
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: What to build
+        type: choice
+        options: [both, android, ios]
+        default: both
+      publish:
+        description: Publish the result (needs both platforms)
+        type: boolean
+        default: false
+      ios_runner:
+        description: Runner for the iOS build
+        type: string
+        default: macos-15
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    if: inputs.platforms != 'ios'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86, x86_64]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read versions
+        run: cat versions.env >> "$GITHUB_ENV"
+      - name: Check out MapLibre Native
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: upstream
+          submodules: recursive
+      - name: Apply patches
+        run: |
+          for p in patches/*.patch; do
+            git -C upstream apply --verbose "$PWD/$p"
+          done
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build the AAR for ${{ matrix.abi }}
+        working-directory: upstream/platform/android
+        run: ./gradlew --no-daemon -Pmaplibre.abis=${{ matrix.abi }} :MapLibreAndroid:assembleOpenglRelease
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: aar-${{ matrix.abi }}
+          path: upstream/platform/android/MapLibreAndroid/build/outputs/aar/MapLibreAndroid-opengl-release.aar
+          if-no-files-found: error
+          retention-days: 7
+
+  android-package:
+    needs: android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: aar-*
+          path: aars
+      - name: Merge the four AARs into a Maven layout
+        run: scripts/package-android.sh aars maven
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: maven
+          path: maven
+          if-no-files-found: error
+          retention-days: 30
+
+  ios:
+    if: inputs.platforms != 'android'
+    runs-on: ${{ inputs.ios_runner }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Read versions
+        run: cat versions.env >> "$GITHUB_ENV"
+      - name: Check out MapLibre Native
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_SHA }}
+          path: upstream
+          submodules: recursive
+      - name: Apply patches
+        run: |
+          for p in patches/*.patch; do
+            git -C upstream apply --verbose "$PWD/$p"
+          done
+      - name: Build the XCFramework
+        working-directory: upstream/platform/ios
+        run: |
+          xcodebuild -version
+          bazel build --compilation_mode=opt --features=dead_strip,thin_lto --objc_enable_binary_stripping \
+            --apple_generate_dsym --output_groups=+dsyms --//:renderer=metal //platform/ios:MapLibre.dynamic \
+            --embed_label="maplibre_ios_${IOS_VERSION}_rtl${BUILD}"
+          echo xcframework="$(bazel info execution_root)/$(bazel cquery --output=files --compilation_mode=opt --//:renderer=metal //platform/ios:MapLibre.dynamic)" >> "$GITHUB_ENV"
+      - name: Zip the debug symbols
+        working-directory: upstream/bazel-bin/platform/ios/MapLibre.dynamic_dsyms
+        run: |
+          zip "$GITHUB_WORKSPACE/MapLibre_ios_device.framework.dSYM.zip" \
+            MapLibre_ios_device.framework.dSYM/Contents/Resources/DWARF/MapLibre_ios_device \
+            MapLibre_ios_device.framework.dSYM/Contents/Info.plist
+      - name: Add the licence and compute the checksum
+        run: |
+          cp "$xcframework" MapLibre.dynamic.xcframework.zip
+          chmod +w MapLibre.dynamic.xcframework.zip
+          (cd upstream && zip "$GITHUB_WORKSPACE/MapLibre.dynamic.xcframework.zip" LICENSE.md)
+          swift package compute-checksum MapLibre.dynamic.xcframework.zip | tee checksum.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: xcframework
+          path: |
+            MapLibre.dynamic.xcframework.zip
+            MapLibre_ios_device.framework.dSYM.zip
+            checksum.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    if: inputs.publish && inputs.platforms == 'both'
+    needs: [android-package, ios]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: maven
+          path: out/maven
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: xcframework
+          path: out/ios
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/publish.sh out/maven out/ios

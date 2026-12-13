@@ -1,0 +1,423 @@
+diff --git i/platform/default/src/mbgl/text/bidi.cpp w/platform/default/src/mbgl/text/bidi.cpp
+index 9fecfcd..fa9b775 100644
+--- i/platform/default/src/mbgl/text/bidi.cpp
++++ w/platform/default/src/mbgl/text/bidi.cpp
+@@ -201,6 +201,43 @@ std::vector<StyledText> BiDi::processStyledText(const StyledText& input, std::se
+     return lines;
+ }
+ 
++std::vector<BiDiRun> BiDi::visualRuns(const std::u16string& input) {
++    std::vector<BiDiRun> runs;
++    if (input.empty()) return runs;
++
++    UErrorCode errorCode = U_ZERO_ERROR;
++    ubidi_setPara(impl->bidiText,
++                  mbgl::utf16char_cast<const UChar*>(input.c_str()),
++                  static_cast<int32_t>(input.size()),
++                  UBIDI_DEFAULT_LTR,
++                  nullptr,
++                  &errorCode);
++    if (U_FAILURE(errorCode)) {
++        runs.push_back({input, false});
++        return runs;
++    }
++
++    errorCode = U_ZERO_ERROR;
++    const int32_t runCount = ubidi_countRuns(impl->bidiText, &errorCode);
++    if (U_FAILURE(errorCode) || runCount <= 0) {
++        runs.push_back({input, false});
++        return runs;
++    }
++
++    runs.reserve(static_cast<std::size_t>(runCount));
++    for (int32_t runIndex = 0; runIndex < runCount; runIndex++) {
++        int32_t logicalStart = 0;
++        int32_t length = 0;
++        const UBiDiDirection direction = ubidi_getVisualRun(impl->bidiText, runIndex, &logicalStart, &length);
++        if (length <= 0) continue;
++        runs.push_back({input.substr(static_cast<std::size_t>(logicalStart), static_cast<std::size_t>(length)),
++                        direction == UBIDI_RTL});
++    }
++
++    if (runs.empty()) runs.push_back({input, false});
++    return runs;
++}
++
+ std::u16string BiDi::writeReverse(const std::u16string& input, std::size_t logicalStart, std::size_t logicalEnd) {
+     UErrorCode errorCode = U_ZERO_ERROR;
+     auto logicalLength = static_cast<int32_t>(logicalEnd - logicalStart);
+diff --git i/src/mbgl/layout/symbol_layout.cpp w/src/mbgl/layout/symbol_layout.cpp
+index 8c216c4..0879113 100644
+--- i/src/mbgl/layout/symbol_layout.cpp
++++ w/src/mbgl/layout/symbol_layout.cpp
+@@ -198,58 +198,94 @@ SymbolLayout::SymbolLayout(const BucketParameters& parameters,
+                             u8string = platform::lowercase(u8string);
+                         }
+ 
+-                        auto u16String = applyArabicShaping(util::convertUTF8ToUTF16(u8string));
+-                        const char16_t* u16Char = u16String.data();
++                        // Keep the raw code points here. Glyph-PBF sections get
++                        // the ICU presentation-form shaping below; sections that
++                        // go to a font-face are shaped by HarfBuzz, which needs
++                        // the unshaped letters to apply the font's own joining
++                        // rules (ICU has no presentation forms for e.g. Kurdish).
++                        auto u16String = util::convertUTF8ToUTF16(u8string);
+                         std::u16string subString;
+                         auto sectionScale = section.fontScale ? *section.fontScale : 1.0;
+                         auto sectionFontStack = section.fontStack ? *section.fontStack : baseFontStack;
+ 
+-                        GlyphIDType subStringtype = getCharGlyphIDType(
+-                            *u16Char, sectionFontStack, layoutParameters.fontFaces, GlyphIDType::FontPBF);
+-
+-                        while (*u16Char) {
+-                            const auto chType = getCharGlyphIDType(
+-                                *u16Char, sectionFontStack, layoutParameters.fontFaces, subStringtype);
+-                            if (chType != subStringtype) {
+-                                if (subString.length()) {
+-                                    ft.formattedText->addTextSection(subString,
+-                                                                     sectionScale,
+-                                                                     sectionFontStack,
+-                                                                     subStringtype,
+-                                                                     false,
+-                                                                     section.textColor);
+-                                    sectionTable[ft.formattedText->getSections().size() - 1] = sectionIndex;
+-                                    if (subStringtype != GlyphIDType::FontPBF) {
+-                                        layoutParameters.glyphDependencies
+-                                            .shapes[section.fontStack ? *section.fontStack : baseFontStack]
+-                                                   [subStringtype]
+-                                            .insert(subString);
+-                                    }
+-                                }
+-
+-                                subString.clear();
+-                                subStringtype = chType;
+-                            }
+-
+-                            subString += *u16Char;
+-
+-                            ++u16Char;
++                        // The glyph source of every character: the glyph PBFs or one of the
++                        // style's font-faces.
++                        const std::size_t charCount = u16String.size();
++                        std::vector<GlyphIDType> charTypes(charCount, GlyphIDType::FontPBF);
++                        for (std::size_t ci = 0; ci < charCount; ++ci) {
++                            charTypes[ci] = getCharGlyphIDType(u16String[ci],
++                                                              sectionFontStack,
++                                                              layoutParameters.fontFaces,
++                                                              ci ? charTypes[ci - 1] : GlyphIDType::FontPBF);
+                         }
+ 
+-                        if (subString.length()) {
+-                            ft.formattedText->addTextSection(subString,
+-                                                             section.fontScale ? *section.fontScale : 1.0,
+-                                                             section.fontStack ? *section.fontStack : baseFontStack,
+-                                                             subStringtype,
+-                                                             true,
+-                                                             section.textColor);
++                        // A space, a digit or light punctuation between two runs of
++                        // the same font-face (or between such a run and the end of the label)
++                        // goes to that font-face too. Sections are laid out left to right in
++                        // logical order and never reordered against each other, so a space
++                        // left on the PBF path would put the words of a right-to-left name in
++                        // reversed order. The font-face must have these glyphs.
++                        if (layoutParameters.fontFaces) {
++                            const auto isJoiner = [](char16_t c) {
++                                return c == u' ' || c == u'\u00A0' || (c >= u'0' && c <= u'9') || c == u'.' ||
++                                       c == u',' || c == u':' || c == u'!';
++                            };
++                            std::size_t ci = 0;
++                            while (ci < charCount) {
++                                if (charTypes[ci] != GlyphIDType::FontPBF || !isJoiner(u16String[ci])) {
++                                    ++ci;
++                                    continue;
++                                }
++                                std::size_t end = ci;
++                                while (end < charCount && charTypes[end] == GlyphIDType::FontPBF &&
++                                       isJoiner(u16String[end])) {
++                                    ++end;
++                                }
++                                const bool hasLeft = ci > 0;
++                                const bool hasRight = end < charCount;
++                                const GlyphIDType left = hasLeft ? charTypes[ci - 1] : GlyphIDType::FontPBF;
++                                const GlyphIDType right = hasRight ? charTypes[end] : GlyphIDType::FontPBF;
++                                GlyphIDType joined = GlyphIDType::FontPBF;
++                                if (hasLeft && hasRight) {
++                                    if (left == right) joined = left;
++                                } else if (hasLeft) {
++                                    joined = left;
++                                } else if (hasRight) {
++                                    joined = right;
++                                }
++                                if (joined != GlyphIDType::FontPBF) {
++                                    for (std::size_t k = ci; k < end; ++k) charTypes[k] = joined;
++                                }
++                                ci = end;
++                            }
++                        }
++
++                        GlyphIDType subStringtype = charCount ? charTypes[0] : GlyphIDType::FontPBF;
++
++                        auto flushSubString = [&](bool keySection) {
++                            if (subString.empty()) return;
++                            if (subStringtype == GlyphIDType::FontPBF) {
++                                subString = applyArabicShaping(subString);
++                            }
++                            ft.formattedText->addTextSection(
++                                subString, sectionScale, sectionFontStack, subStringtype, keySection, section.textColor);
+                             sectionTable[ft.formattedText->getSections().size() - 1] = sectionIndex;
+                             if (subStringtype != GlyphIDType::FontPBF) {
+-                                layoutParameters.glyphDependencies
+-                                    .shapes[section.fontStack ? *section.fontStack : baseFontStack][subStringtype]
+-                                    .insert(subString);
++                                layoutParameters.glyphDependencies.shapes[sectionFontStack][subStringtype].insert(
++                                    subString);
+                             }
++                        };
++
++                        for (std::size_t ci = 0; ci < charCount; ++ci) {
++                            if (charTypes[ci] != subStringtype) {
++                                flushSubString(false);
++                                subString.clear();
++                                subStringtype = charTypes[ci];
++                            }
++                            subString += u16String[ci];
+                         }
++
++                        flushSubString(true);
+                     } catch (...) {
+                         mbgl::Log::Error(
+                             mbgl::Event::ParseTile,
+diff --git i/src/mbgl/text/bidi.hpp w/src/mbgl/text/bidi.hpp
+index 7c00f18..a39c749 100644
+--- i/src/mbgl/text/bidi.hpp
++++ w/src/mbgl/text/bidi.hpp
+@@ -21,6 +21,13 @@ std::u16string applyArabicShaping(const std::u16string&);
+ // of formatting that can happen when BiDi rearranges inputs
+ using StyledText = std::pair<std::u16string, std::vector<uint8_t>>;
+ 
++// A directional run of text, still in logical order. `rtl` tells the shaper
++// which direction the run must be laid out in.
++struct BiDiRun {
++    std::u16string text;
++    bool rtl;
++};
++
+ class BiDi : private util::noncopyable {
+ public:
+     BiDi();
+@@ -31,6 +38,10 @@ public:
+     std::vector<std::u16string> processText(const std::u16string&, std::set<std::size_t>);
+     // Same as processText but preserves per-code-point formatting information
+     std::vector<StyledText> processStyledText(const StyledText&, std::set<std::size_t>);
++    // Split text in logical order into directional runs, returned in visual
++    // (left-to-right) order. Each run keeps its logical character order so a
++    // complex shaper (HarfBuzz) can do the reordering itself.
++    std::vector<BiDiRun> visualRuns(const std::u16string&);
+ 
+ private:
+     void mergeParagraphLineBreaks(std::set<std::size_t>&);
+diff --git i/src/mbgl/text/glyph_manager.cpp w/src/mbgl/text/glyph_manager.cpp
+index a617e9e..5ff2777 100644
+--- i/src/mbgl/text/glyph_manager.cpp
++++ w/src/mbgl/text/glyph_manager.cpp
+@@ -243,13 +243,14 @@ Immutable<Glyph> GlyphManager::getGlyph(const FontStack& fontStack, GlyphID glyp
+ }
+ 
+ void GlyphManager::hbShaping(const std::u16string& text,
++                             bool rtl,
+                              const FontStack& font,
+                              GlyphIDType type,
+                              std::vector<GlyphID>& glyphIDs,
+                              std::vector<HBShapeAdjust>& adjusts) {
+     auto shaper = getHBShaper(font, type);
+     if (shaper) {
+-        shaper->createComplexGlyphIDs(text, glyphIDs, adjusts);
++        shaper->createComplexGlyphIDs(text, rtl, glyphIDs, adjusts);
+     }
+ }
+ 
+diff --git i/src/mbgl/text/glyph_manager.hpp w/src/mbgl/text/glyph_manager.hpp
+index 57abba7..05b9f2d 100644
+--- i/src/mbgl/text/glyph_manager.hpp
++++ w/src/mbgl/text/glyph_manager.hpp
+@@ -70,6 +70,7 @@ public:
+     std::shared_ptr<HBShaper> getHBShaper(FontStack, GlyphIDType);
+ 
+     void hbShaping(const std::u16string &text,
++                   bool rtl,
+                    const FontStack &font,
+                    GlyphIDType type,
+                    std::vector<GlyphID> &glyphIDs,
+diff --git i/src/mbgl/text/harfbuzz.cpp w/src/mbgl/text/harfbuzz.cpp
+index 1bdef90..d6e8f72 100644
+--- i/src/mbgl/text/harfbuzz.cpp
++++ w/src/mbgl/text/harfbuzz.cpp
+@@ -15,7 +15,10 @@ public:
+ 
+     bool valid() { return false; }
+ 
+-    void createComplexGlyphIDs(const std::u16string &, std::vector<GlyphID> &, std::vector<HBShapeAdjust> &) {
++    void createComplexGlyphIDs(const std::u16string &,
++                               bool,
++                               std::vector<GlyphID> &,
++                               std::vector<HBShapeAdjust> &) {
+         assert(false && "can't shaping text without harfbuzz.");
+     }
+ 
+@@ -36,9 +39,10 @@ HBShaper::~HBShaper() {
+ }
+ 
+ void HBShaper::createComplexGlyphIDs(const std::u16string &text,
++                                     bool rtl,
+                                      std::vector<GlyphID> &glyphIDs,
+                                      std::vector<HBShapeAdjust> &adjusts) {
+-    impl->createComplexGlyphIDs(text, glyphIDs, adjusts);
++    impl->createComplexGlyphIDs(text, rtl, glyphIDs, adjusts);
+ }
+ 
+ Glyph HBShaper::rasterizeGlyph(const GlyphID &glyph) {
+diff --git i/src/mbgl/text/harfbuzz.hpp w/src/mbgl/text/harfbuzz.hpp
+index ce28bef..a7e9a24 100644
+--- i/src/mbgl/text/harfbuzz.hpp
++++ w/src/mbgl/text/harfbuzz.hpp
+@@ -29,7 +29,10 @@ public:
+     explicit HBShaper(GlyphIDType type, const std::string &fontFileData, const FreeTypeLibrary &lib);
+     ~HBShaper();
+ 
++    // `text` is one directional run in logical order; when `rtl` is set the
++    // run is shaped right-to-left and the glyphs come back in visual order.
+     void createComplexGlyphIDs(const std::u16string &text,
++                               bool rtl,
+                                std::vector<GlyphID> &glyphIDs,
+                                std::vector<HBShapeAdjust> &adjusts);
+     Glyph rasterizeGlyph(const GlyphID &glyph);
+diff --git i/src/mbgl/text/harfbuzz_impl.cpp w/src/mbgl/text/harfbuzz_impl.cpp
+index 4fda36f..0b9eb7a 100644
+--- i/src/mbgl/text/harfbuzz_impl.cpp
++++ w/src/mbgl/text/harfbuzz_impl.cpp
+@@ -43,6 +43,7 @@ HBShaper::Impl::~Impl() {
+     hb_font_destroy(font);
+ }
+ void HBShaper::Impl::createComplexGlyphIDs(const std::u16string &text,
++                                           bool rtl,
+                                            std::vector<GlyphID> &glyphIDs,
+                                            std::vector<HBShapeAdjust> &adjusts) {
+     if (text.empty()) {
+@@ -55,22 +56,40 @@ void HBShaper::Impl::createComplexGlyphIDs(const std::u16string &text,
+     };
+ 
+     std::vector<TextPart> textParts;
+-    textParts.emplace_back();
+-    auto *lastTextPart = &textParts.back();
+-    lastTextPart->text = text[0];
+-    lastTextPart->script = getUnicodeScript(text[0]);
+ 
+-    for (std::size_t i = 1; i < text.size(); ++i) {
+-        auto ch = text[i];
+-        auto script = getUnicodeScript(text[i]);
++    if (rtl) {
++        // A right-to-left run (Arabic, Kurdish, Hebrew, ...) must be shaped as
++        // one buffer so cursive joining sees every neighbour and HarfBuzz can
++        // hand the glyphs back already in visual order. Spaces and punctuation
++        // inside the run are COMMON script and inherit the run's script.
++        hb_script_t script = HB_SCRIPT_INVALID;
++        for (char16_t ch : text) {
++            const auto s = getUnicodeScript(ch);
++            if (s != HB_SCRIPT_COMMON && s != HB_SCRIPT_INHERITED && s != HB_SCRIPT_UNKNOWN) {
++                script = s;
++                break;
++            }
++        }
++        if (script == HB_SCRIPT_INVALID) script = HB_SCRIPT_ARABIC;
++        textParts.push_back({text, script});
++    } else {
++        textParts.emplace_back();
++        auto *lastTextPart = &textParts.back();
++        lastTextPart->text = text[0];
++        lastTextPart->script = getUnicodeScript(text[0]);
+ 
+-        if (lastTextPart->script == script || script == HB_SCRIPT_INHERITED) {
+-            lastTextPart->text += (ch);
+-        } else {
+-            textParts.emplace_back();
+-            lastTextPart = &textParts.back();
+-            lastTextPart->text = (ch);
+-            lastTextPart->script = script;
++        for (std::size_t i = 1; i < text.size(); ++i) {
++            auto ch = text[i];
++            auto script = getUnicodeScript(text[i]);
++
++            if (lastTextPart->script == script || script == HB_SCRIPT_INHERITED) {
++                lastTextPart->text += (ch);
++            } else {
++                textParts.emplace_back();
++                lastTextPart = &textParts.back();
++                lastTextPart->text = (ch);
++                lastTextPart->script = script;
++            }
+         }
+     }
+ 
+@@ -78,7 +97,7 @@ void HBShaper::Impl::createComplexGlyphIDs(const std::u16string &text,
+         // Setup harfbuzz
+         hb_buffer_reset(buffer);
+ 
+-        hb_buffer_set_direction(buffer, HB_DIRECTION_LTR);
++        hb_buffer_set_direction(buffer, rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+         hb_buffer_set_script(buffer, textPart.script);
+         hb_buffer_set_language(buffer, getDefaultLanguage());
+         size_t length = textPart.text.size();
+@@ -93,8 +112,8 @@ void HBShaper::Impl::createComplexGlyphIDs(const std::u16string &text,
+         hb_glyph_info_t *glyphInfo = hb_buffer_get_glyph_infos(buffer, &glyphCount);
+         hb_glyph_position_t *glyphPos = hb_buffer_get_glyph_positions(buffer, &glyphCount);
+ 
+-        glyphIDs.reserve(glyphCount);
+-        adjusts.reserve(glyphCount);
++        glyphIDs.reserve(glyphIDs.size() + glyphCount);
++        adjusts.reserve(adjusts.size() + glyphCount);
+ 
+         for (uint32_t i = 0; i < glyphCount; ++i) {
+             glyphIDs.emplace_back(glyphInfo[i].codepoint, type);
+diff --git i/src/mbgl/text/harfbuzz_impl.hpp w/src/mbgl/text/harfbuzz_impl.hpp
+index 7bbfbbe..e087bbb 100644
+--- i/src/mbgl/text/harfbuzz_impl.hpp
++++ w/src/mbgl/text/harfbuzz_impl.hpp
+@@ -18,6 +18,7 @@ public:
+     ~Impl();
+ 
+     void createComplexGlyphIDs(const std::u16string &text,
++                               bool rtl,
+                                std::vector<GlyphID> &glyphIDs,
+                                std::vector<HBShapeAdjust> &adjusts);
+ 
+diff --git i/src/mbgl/tile/geometry_tile.cpp w/src/mbgl/tile/geometry_tile.cpp
+index d51724f..66c370c 100644
+--- i/src/mbgl/tile/geometry_tile.cpp
++++ w/src/mbgl/tile/geometry_tile.cpp
+@@ -17,6 +17,7 @@
+ #include <mbgl/tile/geometry_tile_data.hpp>
+ #include <mbgl/tile/geometry_tile_worker.hpp>
+ #include <mbgl/tile/tile_observer.hpp>
++#include <mbgl/text/bidi.hpp>
+ #include <mbgl/util/instrumentation.hpp>
+ #include <mbgl/util/logging.hpp>
+ #include <mbgl/util/thread_pool.hpp>
+@@ -380,6 +381,7 @@ void GeometryTile::onGlyphsAvailable(GlyphMap glyphMap, [[maybe_unused]] HBShape
+ 
+     HBShapeResults results;
+ #ifdef MLN_TEXT_SHAPING_HARFBUZZ
++    BiDi bidi;
+     for (auto& fontStackIT : requests) {
+         auto fontStack = fontStackIT.first;
+         auto& fontTypes = fontStackIT.second;
+@@ -391,7 +393,9 @@ void GeometryTile::onGlyphsAvailable(GlyphMap glyphMap, [[maybe_unused]] HBShape
+                 std::vector<GlyphID> shapedGlyphIDs;
+                 std::shared_ptr<std::vector<HBShapeAdjust>> shapedAdjusts =
+                     std::make_shared<std::vector<HBShapeAdjust>>();
+-                glyphManager->hbShaping(str, fontStack, type, shapedGlyphIDs, *shapedAdjusts);
++                for (const auto& run : bidi.visualRuns(str)) {
++                    glyphManager->hbShaping(run.text, run.rtl, fontStack, type, shapedGlyphIDs, *shapedAdjusts);
++                }
+                 std::u16string shapedstr;
+ 
+                 shapedstr.reserve(shapedGlyphIDs.size());
